@@ -96,3 +96,7 @@ tests/test.sh
 ```
 
 The self-test uses a throwaway lock store and never touches your real locks.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

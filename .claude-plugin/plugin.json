@@ -5,5 +5,15 @@
   "author": {
     "name": "Andrei Markovits"
   },
-  "keywords": ["ios", "android", "mobile", "simulator", "device", "lock", "mobile-mcp", "mobilecli"]
+  "keywords": [
+    "ios",
+    "android",
+    "mobile",
+    "simulator",
+    "device",
+    "lock",
+    "mobile-mcp",
+    "mobilecli"
+  ],
+  "license": "MIT"
 }
