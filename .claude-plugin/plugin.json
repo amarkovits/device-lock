@@ -1,0 +1,9 @@
+{
+  "name": "device-lock",
+  "version": "0.1.0",
+  "description": "Stops parallel Claude Code sessions from fighting over the same phone or simulator. A session that uses a device claims it; other sessions wait until it is free.",
+  "author": {
+    "name": "Andrei Markovits"
+  },
+  "keywords": ["ios", "android", "mobile", "simulator", "device", "lock", "mobile-mcp", "mobilecli"]
+}

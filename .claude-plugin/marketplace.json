@@ -1,0 +1,16 @@
+{
+  "$schema": "https://www.schemastore.org/claude-code-marketplace.json",
+  "name": "device-lock",
+  "description": "A cross-session device lock for Claude Code.",
+  "owner": {
+    "name": "Andrei Markovits"
+  },
+  "plugins": [
+    {
+      "name": "device-lock",
+      "description": "Stops parallel Claude Code sessions from fighting over the same phone or simulator. A session that uses a device claims it; other sessions wait until it is free.",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}

@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""device-lock: a cross-session lock on phones and simulators for Claude Code.
+
+Every Claude Code instance on this machine (any config dir, CLI or desktop app)
+shares one lock store, ~/.device-lock/locks. A session that touches a device
+(mobile-mcp tools, mobilecli, adb, xcodebuild, devicectl, ios-deploy, flutter)
+claims it. A call from another session waits until the device is free, up to
+DEVICE_LOCK_HOOK_WAIT seconds (default 600), and is then blocked.
+
+Hook entry points (read the hook JSON on stdin):
+  device-lock hook-pre        PreToolUse: claim the device, waiting if needed
+  device-lock hook-end        SessionEnd: release everything the session holds
+
+Commands:
+  device-lock lock DEVICE [--hold MIN]   claim DEVICE now (waits if it is busy),
+                                         e.g. before a long build; --hold keeps it
+                                         MIN minutes without use (default 15)
+  device-lock done [DEVICE]   release what this session (or terminal) holds
+  device-lock status          show every held device
+  device-lock wait DEVICE     block until DEVICE is free
+  device-lock release DEVICE  free DEVICE now, whoever holds it
+  device-lock release --all   free every device
+
+A lock frees itself when the holding Claude process exits, or after
+DEVICE_LOCK_IDLE_MINUTES (default 15) without a device call from its holder.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.environ.get("DEVICE_LOCK_DIR", os.path.join(HOME, ".device-lock"))
+LOCKS = os.path.join(BASE, "locks")
+ALIAS_CACHE = os.path.join(BASE, "aliases.json")
+SELF = os.path.abspath(__file__)
+
+IDLE_SECONDS = float(os.environ.get("DEVICE_LOCK_IDLE_MINUTES", "15")) * 60
+HOOK_WAIT_SECONDS = float(os.environ.get("DEVICE_LOCK_HOOK_WAIT", "600"))
+POLL_SECONDS = 2.0
+ALIAS_TTL = 600
+
+# A UDID (iOS real or simulator) or anything that already looks like an id.
+UDID_RE = re.compile(r"^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}|[0-9a-fA-F]{40})$")
+
+
+# ---------------------------------------------------------------- device ids
+
+def _norm_name(s):
+    return s.replace("’", "'").replace("‘", "'").strip().lower()
+
+
+def _load_aliases():
+    """name -> id map from `mobilecli devices`, cached for ALIAS_TTL."""
+    try:
+        with open(ALIAS_CACHE) as f:
+            data = json.load(f)
+        if time.time() - data.get("at", 0) < ALIAS_TTL:
+            return data.get("names", {})
+    except (OSError, ValueError):
+        pass
+    names = {}
+    exe = shutil.which("mobilecli") or "/opt/homebrew/bin/mobilecli"
+    try:
+        out = subprocess.run([exe, "devices", "--include-offline"], capture_output=True, text=True, timeout=8).stdout
+        for d in json.loads(out).get("data", {}).get("devices", []):
+            if d.get("name") and d.get("id"):
+                names.setdefault(_norm_name(d["name"]), d["id"])
+    except Exception:
+        return names
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        tmp = ALIAS_CACHE + ".%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump({"at": time.time(), "names": names}, f)
+        os.replace(tmp, ALIAS_CACHE)
+    except OSError:
+        pass
+    return names
+
+
+def canonical(device):
+    """Map a device reference (UDID, serial or name) to one lock key."""
+    d = device.strip().strip("'\"")
+    if not d:
+        return None
+    if UDID_RE.match(d):
+        return d.upper()
+    by_name = _load_aliases().get(_norm_name(d))
+    if by_name:
+        return by_name.upper() if UDID_RE.match(by_name) else by_name
+    return d  # Android serial, emulator-5554, host:port, unknown name
+
+
+def _opt(tokens, names):
+    """Values of options like --device X / --device=X / -s X."""
+    vals = []
+    for i, t in enumerate(tokens):
+        for n in names:
+            if t == n and i + 1 < len(tokens):
+                vals.append(tokens[i + 1])
+            elif n.startswith("--") and t.startswith(n + "="):
+                vals.append(t[len(n) + 1:])
+    return vals
+
+
+def _segments(command):
+    """Split a shell command line into simple commands, as token lists."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        tokens = command.split()
+    seg = []
+    for t in tokens:
+        if t and set(t) <= set(";&|()"):
+            if seg:
+                yield seg
+            seg = []
+        else:
+            seg.append(t)
+    if seg:
+        yield seg
+
+
+def devices_in_bash(command):
+    found = []
+    for seg in _segments(command):
+        env = {}
+        while seg and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[0]):
+            k, v = seg[0].split("=", 1)
+            env[k] = v
+            seg = seg[1:]
+        if not seg:
+            continue
+        prog = os.path.basename(seg[0])
+        args = seg[1:]
+        if prog in ("sudo", "env", "time", "exec", "npx", "python3", "python") and args:
+            prog, args = os.path.basename(args[0]), args[1:]
+        if prog == "mobilecli":
+            found += _opt(args, ["--device"])
+        elif prog == "adb":
+            found += _opt(args, ["-s"])
+            if env.get("ANDROID_SERIAL"):
+                found.append(env["ANDROID_SERIAL"])
+        elif prog == "xcodebuild":
+            for dest in _opt(args, ["-destination"]):
+                for part in dest.split(","):
+                    k, _, v = part.partition("=")
+                    if k.strip() in ("id", "name") and v.strip() and "Any" not in v:
+                        found.append(v.strip())
+        elif prog == "xcrun" and args and args[0] == "devicectl":
+            found += _opt(args, ["--device", "-d"])
+        elif prog == "ios-deploy":
+            found += _opt(args, ["--id", "-i"])
+        elif prog == "flutter":
+            found += _opt(args, ["--device-id", "-d"])
+        elif prog == "device-lock" and args and args[0] == "lock":
+            found += [a for a in args[1:] if not a.startswith("-") and not a.isdigit()]
+    return found
+
+
+def devices_in_call(payload):
+    tool = payload.get("tool_name", "")
+    ti = payload.get("tool_input") or {}
+    raw = []
+    if tool.startswith("mcp__") and "mobile" in tool:
+        if tool.endswith(("_list_available_devices", "_list_remote_devices", "_allocate_remote_device",
+                          "_login_to_cloud_provider", "get_more_tools")):
+            return []
+        if isinstance(ti.get("device"), str):
+            raw.append(ti["device"])
+        for step in ti.get("steps") or []:  # mobile_batch_commands: a step may name its own device
+            dev = (step.get("arguments") or {}).get("device") if isinstance(step, dict) else None
+            if isinstance(dev, str):
+                raw.append(dev)
+    elif tool == "Bash":
+        raw = devices_in_bash(ti.get("command", ""))
+    keys = []
+    for r in raw:
+        k = canonical(r)
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+# ------------------------------------------------------------- owner process
+
+def _ps(pid, field):
+    try:
+        return subprocess.run(["ps", "-o", field + "=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=3).stdout.strip()
+    except Exception:
+        return ""
+
+
+def claude_process():
+    """(pid, start time) of the Claude Code process this command runs under."""
+    env_pid = os.environ.get("CLAUDE_PID", "")
+    if env_pid.isdigit():
+        return int(env_pid), _ps(env_pid, "lstart")
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            break
+        comm = _ps(pid, "comm")
+        if os.path.basename(comm) == "claude" or comm.endswith("/claude"):
+            return pid, _ps(pid, "lstart")
+        parent = _ps(pid, "ppid")
+        if not parent.isdigit():
+            break
+        pid = int(parent)
+    return None, ""
+
+
+def whoami(session_id=None, cwd=None):
+    """Lock owner identity for the calling Claude session, or for the terminal."""
+    pid, start = claude_process()
+    sid = session_id or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not pid and not sid:  # a person in a terminal: the lock lives as long as that shell
+        shell = os.getppid()
+        return {"session_id": "terminal-%d" % shell, "cwd": cwd or os.getcwd(), "config_dir": "terminal",
+                "pid": shell, "pid_start": _ps(shell, "lstart")}
+    return {
+        "session_id": sid or "unknown",
+        "cwd": cwd or os.getcwd(),
+        "config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude",
+        "pid": pid,
+        "pid_start": start,
+    }
+
+
+def owner_alive(info):
+    pid = info.get("pid")
+    if not pid:
+        return True  # unknown: rely on the idle timeout
+    return _ps(pid, "lstart") == info.get("pid_start") != ""
+
+
+def same_owner(info, me):
+    if info.get("session_id") and info.get("session_id") == me.get("session_id"):
+        return True
+    return bool(info.get("pid") and info.get("pid") == me.get("pid")
+                and info.get("pid_start") and info.get("pid_start") == me.get("pid_start"))
+
+
+# --------------------------------------------------------------------- locks
+
+def _lockdir(key):
+    return os.path.join(LOCKS, re.sub(r"[^A-Za-z0-9._-]", "_", key))
+
+
+def read_lock(key):
+    try:
+        with open(os.path.join(_lockdir(key), "owner.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_owner(key, info):
+    path = os.path.join(_lockdir(key), "owner.json")
+    tmp = path + ".%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(info, f, indent=1)
+    os.replace(tmp, path)
+
+
+def _remove(key):
+    shutil.rmtree(_lockdir(key), ignore_errors=True)
+
+
+def _idle_limit(info):
+    return float(info.get("hold_minutes") or IDLE_SECONDS / 60) * 60
+
+
+def stale_reason(info):
+    if info is None:
+        return "unreadable"
+    if not owner_alive(info):
+        return "its holder has exited"
+    if time.time() - info.get("last_used", 0) > _idle_limit(info):
+        return "idle for over %d min" % (_idle_limit(info) // 60)
+    return None
+
+
+def try_acquire(key, me, hold_minutes=None):
+    """Return (holder, fresh). holder is None when `me` now holds `key`;
+    fresh is True when this call newly claimed it."""
+    os.makedirs(LOCKS, exist_ok=True)
+    d = _lockdir(key)
+    for _ in range(3):
+        try:
+            os.mkdir(d)
+        except FileExistsError:
+            info = read_lock(key)
+            if info is None:
+                # Holder is between mkdir and writing owner.json; give it a moment.
+                time.sleep(0.2)
+                info = read_lock(key)
+                if info is None and time.time() - os.stat(d).st_mtime > 5:
+                    _remove(key)
+                    continue
+                if info is None:
+                    return {"session_id": "?", "cwd": "?", "acquired": time.time()}, False
+            if same_owner(info, me):
+                info["last_used"] = time.time()
+                if me.get("pid"):
+                    info["pid"], info["pid_start"] = me["pid"], me["pid_start"]
+                if me.get("session_id") not in (None, "unknown"):
+                    info["session_id"] = me["session_id"]
+                if hold_minutes:
+                    info["hold_minutes"] = hold_minutes
+                _write_owner(key, info)
+                return None, False
+            if stale_reason(info):
+                _remove(key)
+                continue
+            return info, False
+        now = time.time()
+        info = dict(me, device=key, acquired=now, last_used=now)
+        if hold_minutes:
+            info["hold_minutes"] = hold_minutes
+        _write_owner(key, info)
+        return None, True
+    return read_lock(key) or {"session_id": "?", "cwd": "?", "acquired": time.time()}, False
+
+
+def acquire_all(keys, me, deadline, hold_minutes=None, on_wait=None):
+    """Claim every key, polling until `deadline`. Returns (blocked, fresh_keys)."""
+    fresh = []
+    while True:
+        blocked = {}
+        for k in keys:
+            holder, new = try_acquire(k, me, hold_minutes)
+            if holder:
+                blocked[k] = holder
+            elif new:
+                fresh.append(k)
+        if not blocked or time.time() >= deadline:
+            return blocked, fresh
+        if on_wait:
+            on_wait(blocked)
+        time.sleep(POLL_SECONDS)
+
+
+def _ago(t):
+    s = int(time.time() - t)
+    return "%ds" % s if s < 90 else "%dm" % (s // 60)
+
+
+def describe(info):
+    return "session %s… (cwd %s, %s), held %s, last used %s ago" % (
+        str(info.get("session_id", "?"))[:8], info.get("cwd", "?"), info.get("config_dir", "?"),
+        _ago(info.get("acquired", time.time())), _ago(info.get("last_used", time.time())))
+
+
+def iter_locks():
+    if not os.path.isdir(LOCKS):
+        return
+    for name in sorted(os.listdir(LOCKS)):
+        try:
+            with open(os.path.join(LOCKS, name, "owner.json")) as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            info = None
+        yield name, info
+
+
+# --------------------------------------------------------------------- hooks
+
+def hook_pre():
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    keys = devices_in_call(payload)
+    if not keys:
+        return 0
+    me = whoami(payload.get("session_id"), payload.get("cwd"))
+    start = time.time()
+    blocked, fresh = acquire_all(keys, me, start + HOOK_WAIT_SECONDS)
+    waited = time.time() - start
+    if not blocked:
+        out = {}
+        if waited > POLL_SECONDS:
+            out["systemMessage"] = "Waited %s for %s to be free." % (_ago(start), ", ".join(keys))
+        if fresh:
+            out["hookSpecificOutput"] = {
+                "hookEventName": "PreToolUse",
+                "additionalContext": (
+                    "This session now holds the device lock on %s; other Claude sessions wait for it. "
+                    "When you are done testing on it, run `%s done` so they can go ahead."
+                    % (", ".join(fresh), SELF))}
+        if out:
+            print(json.dumps(out))
+        return 0
+    k, holder = next(iter(blocked.items()))
+    reason = (
+        "Device %s is in use by another Claude session: %s. This call waited %s and the device is still busy. "
+        "Do not try to get around this lock. To keep waiting, run `%s wait %s` with run_in_background, "
+        "and retry this call when that command exits. The lock frees itself when that session ends, runs "
+        "`device-lock done`, or goes %d min without device use. If the user says the other session is done, "
+        "`%s release %s` frees it now."
+        % (k, describe(holder), _ago(start), SELF, shlex.quote(k), _idle_limit(holder) // 60, SELF, shlex.quote(k)))
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason}}))
+    return 0
+
+
+def hook_end():
+    try:
+        sid = json.load(sys.stdin).get("session_id")
+    except ValueError:
+        return 0
+    if not sid:
+        return 0
+    for name, info in iter_locks():
+        if info and info.get("session_id") == sid:
+            shutil.rmtree(os.path.join(LOCKS, name), ignore_errors=True)
+    return 0
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_status():
+    rows = list(iter_locks())
+    if not rows:
+        print("No devices are locked.")
+        return 0
+    for name, info in rows:
+        stale = stale_reason(info)
+        print("%s  %s%s" % (info.get("device", name) if info else name, describe(info or {}),
+                            "  [stale: %s]" % stale if stale else ""))
+    return 0
+
+
+def cmd_lock(args):
+    hold = None
+    devices = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--hold" and i + 1 < len(args):
+            hold = float(args[i + 1])
+            i += 2
+            continue
+        devices.append(args[i])
+        i += 1
+    keys = [k for k in (canonical(d) for d in devices) if k]
+    if not keys:
+        print("usage: device-lock lock DEVICE [--hold MIN]", file=sys.stderr)
+        return 2
+    me = whoami()
+    told = set()
+
+    def on_wait(blocked):
+        for k, h in blocked.items():
+            if k not in told:
+                print("Waiting for %s, held by %s" % (k, describe(h)), flush=True)
+                told.add(k)
+
+    blocked, _ = acquire_all(keys, me, float("inf"), hold, on_wait)
+    for k in keys:
+        print("Locked %s for %s%s." % (k, me["session_id"][:8] + "…",
+                                       " (kept %g min without use)" % hold if hold else ""))
+    return 0
+
+
+def cmd_done(device=None):
+    me = whoami()
+    want = canonical(device) if device else None
+    freed, others = [], []
+    for name, info in iter_locks():
+        if not info or (want and info.get("device") != want):
+            continue
+        if same_owner(info, me):
+            shutil.rmtree(os.path.join(LOCKS, name), ignore_errors=True)
+            freed.append(info.get("device", name))
+        else:
+            others.append(info.get("device", name))
+    if freed:
+        print("Released %s." % ", ".join(freed))
+    elif want and others:
+        print("%s is held by another session, not this one. Left it alone." % want)
+    else:
+        print("This session holds no device%s." % (" " + want if want else ""))
+    return 0
+
+
+def cmd_wait(device):
+    key = canonical(device) or device
+    while True:
+        info = read_lock(key)
+        if info is None or stale_reason(info):
+            print("%s is free." % key)
+            return 0
+        time.sleep(POLL_SECONDS * 2)
+
+
+def cmd_release(arg):
+    if arg == "--all":
+        shutil.rmtree(LOCKS, ignore_errors=True)
+        print("Released every device.")
+        return 0
+    key = canonical(arg) or arg
+    if read_lock(key) is None and not os.path.isdir(_lockdir(key)):
+        print("%s was not locked." % key)
+        return 0
+    _remove(key)
+    print("Released %s." % key)
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[1], argv[2:]
+    try:
+        if cmd == "hook-pre":
+            return hook_pre()
+        if cmd == "hook-end":
+            return hook_end()
+        if cmd == "status":
+            return cmd_status()
+        if cmd == "lock" and rest:
+            return cmd_lock(rest)
+        if cmd == "done":
+            return cmd_done(rest[0] if rest else None)
+        if cmd == "wait" and rest:
+            return cmd_wait(rest[0])
+        if cmd == "release" and rest:
+            return cmd_release(rest[0])
+        if cmd == "devices-in" and rest:  # debugging: which locks would this call take?
+            print(json.dumps(devices_in_call(json.loads(rest[0]))))
+            return 0
+    except Exception as e:  # never break a tool call because the lock tool failed
+        print("device-lock: %s" % e, file=sys.stderr)
+        return 0 if cmd.startswith("hook") else 1
+    print(__doc__.strip())
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|mcp__.*mobile.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/device-lock\" hook-pre",
+            "timeout": 660,
+            "statusMessage": "Checking device lock (waits if another session has the device)"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/device-lock\" hook-end",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
